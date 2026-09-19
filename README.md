@@ -1,8 +1,19 @@
 # Metropolia
 
-## Accident Risk & Hotspot Detection
+## Flexible Velocity Through Risk Detection
 
-A data-driven analysis to identify accident hotspots and understand accident risk patterns in Metropolia.
+A data-driven approach to flexible speed recommendations based on weather, visibility, and road risk conditions.
+
+## Core Idea
+
+Metropolia uses historical accident and environmental data to identify conditions associated with higher road risk. These insights are used to support flexible speed recommendations displayed through digital roadside signage.
+
+## Project Objective
+
+- Detect road risk conditions
+- Identify factors associated with accident severity
+- Develop risk-based speed recommendations
+- Support safer driving through dynamic roadside information
 
 ## Project Structure
 
