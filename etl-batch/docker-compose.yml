@@ -5,7 +5,11 @@
 # Blok template bersama untuk semua container Airflow
 # YAML Anchor (&airflow-common) dipakai supaya pengaturan tidak ditulis berulang.
 x-airflow-common: &airflow-common
-  # Image dosen: sudah berisi Java OpenJDK 17, PySpark 3.5.0, dan driver PostgreSQL
+  # Image dibangun sendiri dari ./docker/Dockerfile (Airflow resmi + Java + PySpark 3.5.0).
+  # Build pertama kali butuh beberapa menit dan unduhan sekitar 1 GB, setelah itu tersimpan (cache).
+  # Folder ./docker dipakai sebagai konteks build supaya folder data/ (besar) tidak ikut terkirim.
+  build:
+    context: ./docker
   image: iqdamshidqi/airflow-pyspark:2.8.1
 
   environment:
