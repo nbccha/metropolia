@@ -1,6 +1,6 @@
 # Dataset
 data/raw/*
-data/processed/*
+etl-batch/data/processed/*
 
 # Python
 __pycache__/
