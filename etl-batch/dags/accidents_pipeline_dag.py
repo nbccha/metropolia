@@ -46,7 +46,7 @@ with DAG(
     dag_id='us_accidents_batch_pipeline',
     default_args=default_args,
     description='Pipeline Batch ETL Kecelakaan Lalu Lintas AS (data bersih) + Lookup Zona',
-    schedule_interval='@daily',
+    schedule_interval='@hourly',
     catchup=False,
     # Hanya 1 run aktif dalam satu waktu. Kalau 2 run jalan bersamaan, keduanya menulis
     # ke tabel staging yang sama dan isinya bisa dobel.
