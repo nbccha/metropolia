@@ -2,6 +2,12 @@ BEGIN;
 
 CREATE SCHEMA IF NOT EXISTS metropolia_stream;
 
+CREATE TABLE IF NOT EXISTS metropolia_stream.dim_zone (
+    zone_id          TEXT PRIMARY KEY,
+    zone_center_lat  DOUBLE PRECISION,
+    zone_center_lng  DOUBLE PRECISION
+);
+
 CREATE TABLE IF NOT EXISTS metropolia_stream.accident_raw (
     dataset_id      TEXT NOT NULL,
     accident_id     TEXT NOT NULL,
@@ -65,7 +71,7 @@ CREATE TABLE IF NOT EXISTS metropolia_stream.rejected_messages (
     PRIMARY KEY (topic, partition_id, kafka_offset)
 );
 
--- Menggunakan lookup zona existing dari Batch ETL.
+-- Menggunakan lookup zona milik Streaming ETL.
 CREATE OR REPLACE VIEW metropolia_stream.v_risk_features AS
 SELECT
     t.*,
@@ -81,7 +87,7 @@ SELECT
 
 FROM metropolia_stream.accident_transformed t
 
-LEFT JOIN public.dim_zone z
+LEFT JOIN metropolia_stream.dim_zone z
     ON t.zone_id = z.zone_id;
 
 COMMIT;

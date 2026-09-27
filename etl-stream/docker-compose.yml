@@ -1,8 +1,6 @@
 name: metropolia-stream-manual
 
 services:
-  # Menyiapkan permission volume Kafka.
-  # Selesai sekali, lalu normal jika berstatus Exited (0).
   kafka-storage-init:
     image: apache/kafka:3.9.1
     user: "0:0"
@@ -57,6 +55,36 @@ services:
 
     restart: "no"
 
+  stream-postgres:
+    image: postgres:15-alpine
+
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Isi POSTGRES_PASSWORD di .env}
+
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5434}:5432"
+
+    volumes:
+      - stream_postgres_data:/var/lib/postgresql/data
+
+      - type: bind
+        source: ./data/Zone_Lookup
+        target: /lookup
+        read_only: true
+        bind:
+          create_host_path: false
+
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+    restart: "no"
+
   producer:
     build: ./producer
 
@@ -70,7 +98,7 @@ services:
 
     volumes:
       - type: bind
-        source: ../etl-batch/data/processed/US_Accidents_Clean
+        source: ./data/US_Accidents_Clean
         target: /data
         read_only: true
         bind:
@@ -84,23 +112,18 @@ services:
 
   consumer:
     build: ./consumer
+
     env_file:
       - .env
-
-    networks:
-      - default
-      - warehouse
 
     depends_on:
       kafka:
         condition: service_healthy
+      stream-postgres:
+        condition: service_healthy
 
     restart: "no"
 
-networks:
-  warehouse:
-    external: true
-    name: ${BATCH_NETWORK}
-
 volumes:
   kafka_data:
+  stream_postgres_data:
