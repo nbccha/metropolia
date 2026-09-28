@@ -1,161 +1,123 @@
-import csv
 import json
 import os
 import time
-from pathlib import Path
-
+from dotenv import load_dotenv
 from kafka import KafkaProducer
-from kafka.errors import KafkaError
+import pandas as pd
+import numpy as np
+
+# Load variabel dari file .env
+load_dotenv()
+
+bootstrap_servers = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092")
+topic_name = os.getenv("KAFKA_TOPIC", "us-accidents-topic")
 
 
-BROKER = os.environ["KAFKA_BROKER"]
-TOPIC = os.environ["KAFKA_TOPIC"]
-DATASET_ID = os.environ["DATASET_ID"]
-
-DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
-MAX_EVENTS = int(os.getenv("MAX_EVENTS", "20"))
-INTERVAL = float(os.getenv("SEND_INTERVAL_SECONDS", "2"))
-
-REQUIRED_COLUMNS = {
-    "ID",
-    "Start_Time",
-    "Zone_ID",
-    "Severity",
-    "Weather_Macro",
-    "Road_Condition",
-}
+# Fungsi biasa pengganti lambda untuk serialisasi data ke JSON
+def json_serializer(v):
+  # default=str menangani tipe data waktu/timestamp pandas agar bisa di-encode ke json
+  return json.dumps(v, default=str).encode("utf-8")
 
 
-def connect_kafka():
-    for attempt in range(1, 13):
-        try:
-            return KafkaProducer(
-                bootstrap_servers=BROKER,
-                enable_idempotence=True,
-                acks="all",
-                max_in_flight_requests_per_connection=1,
-                request_timeout_ms=10000,
-                delivery_timeout_ms=30000,
-                max_block_ms=10000,
-                allow_auto_create_topics=False,
-                key_serializer=lambda key: key.encode("utf-8"),
-                value_serializer=lambda value: json.dumps(
-                    value,
-                    ensure_ascii=False,
-                    allow_nan=False,
-                ).encode("utf-8"),
-            )
+# Inisialisasi Kafka Producer menggunakan fungsi serializer di atas
+producer = KafkaProducer(
+    bootstrap_servers=bootstrap_servers, value_serializer=json_serializer
+)
 
-        except KafkaError as error:
-            print(
-                f"[KAFKA-RETRY] attempt={attempt} "
-                f"error={type(error).__name__}",
-                flush=True,
-            )
-
-            if attempt == 12:
-                raise
-
-            time.sleep(3)
+# Path file CSV di dalam container Docker (hasil mounting volume)
+csv_file_path = "/app/data/us_accidents.csv"
+chunk_size = 10000  # Membaca 10.000 baris sekali jalan agar RAM aman
 
 
-def read_records():
-    files = sorted(DATA_DIR.rglob("*.csv"))
+def transform_chunk(chunk):
+    # 1. Membersihkan nama kolom agar sesuai dengan init.sql & consumer.py
+    chunk.columns = (
+        chunk.columns.str.replace("(","_",regex=False)
+        .str.replace(")","",regex=False)
+        .str.replace("%", "percent", regex=False)
+        .str.replace(" ","_",regex=False)
+        .str.lower()
+    )
 
-    if not files:
-        raise FileNotFoundError(
-            f"Tidak ada CSV pada {DATA_DIR}. "
-            "Periksa volume dataset di docker-compose.yml."
+    # 2. Parsing Tanggal & Ekstraksi Fitur Temporal (Waktu)
+    if "start_time" in chunk.columns:
+        chunk["start_time"] = pd.to_datetime(chunk["start_time"], errors="coerce")
+        chunk["hour"] = chunk["start_time"].dt.hour
+        chunk["dayofweek"] = chunk["start_time"].dt.dayofweek + 1 # 1=Senin, 7=Minggu
+        chunk["month"] = chunk["start_time"].dt.month
+        chunk["year"] = chunk["start_time"].dt.year
+        chunk["is_weekend"] = chunk["dayofweek"].isin([1, 7]).astype(int)
+
+    if "end_time" in chunk.columns and "start_time" in chunk.columns:
+        chunk["end_time"] = pd.to_datetime(chunk["end_time"], errors="coerce")
+        # Durasi dalam menit
+        chunk["duration_minutes"] = (chunk["end_time"] - chunk["start_time"]).dt.total_seconds() / 60.0
+
+    # 3. Macro Weather Clustering (Pengelompokan cuaca makro)
+    if "weather_condition" in chunk.columns:
+        conditions = chunk["weather_condition"].fillna("Other").astype(str)
+        
+        choices = ["Rain", "Snow", "Fog", "Severe", "Clear"]
+        conditions_list = [
+            conditions.str.contains("rain|drizzle|shower", case=False, na=False),
+            conditions.str.contains("snow|ice|sleet|freez", case=False, na=False),
+            conditions.str.contains("fog|mist|haze", case=False, na=False),
+            conditions.str.contains("storm|thunder|tornado", case=False, na=False),
+            conditions.str.contains("clear|fair|cloud|overcast", case=False, na=False)
+        ]
+        chunk["weather_macro"] = np.select(conditions_list, choices, default="Other")
+
+    # 4. Pembuatan Zone_ID (Geofencing Grid 0.1°)
+    if "start_lat" in chunk.columns and "start_lng" in chunk.columns:
+        lat_grid = (chunk["start_lat"] // 0.1) * 0.1
+        lng_grid = (chunk["start_lng"] // 0.1) * 0.1
+        chunk["zone_id"] = "ZONE_" + lat_grid.round(2).astype(str) + "_" + lng_grid.round(2).astype(str)
+
+    # Konversi timestamp kembali ke string agar aman diserialisasi ke JSON
+    if "start_time" in chunk.columns:
+        chunk["start_time"] = chunk["start_time"].astype(str)
+    if "end_time" in chunk.columns:
+        chunk["end_time"] = chunk["end_time"].astype(str)
+
+    # Ganti nilai NaN/NaT dengan None agar jadi NULL di database
+    chunk = chunk.where(pd.notnull(chunk), None)
+    return chunk
+
+
+def run_producer():
+  print(
+      f"Memulai pengiriman data dari {csv_file_path} ke Kafka topic:"
+      f" {topic_name}..."
+  )
+
+  try:
+    # Membaca CSV dengan chunking untuk mencegah Out of Memory (OOM)
+    for chunk in pd.read_csv(csv_file_path, chunksize=chunk_size):
+      # Terapkan transformasi (cleaning, temporal, weather macro, zone_id)
+      processed_chunk = transform_chunk(chunk)
+      
+      for _, row in processed_chunk.iterrows():
+        row_dict = row.to_dict()
+        record_id = str(row_dict.get("id", ""))
+
+        # Kirim data ke Kafka
+        producer.send(
+            topic_name, 
+            key=record_id.encode("utf-8") if record_id else None,
+            value=row_dict
         )
 
-    for csv_file in files:
-        print(f"[SOURCE] Membaca {csv_file}", flush=True)
+      print(f"Berhasil mengirim {len(processed_chunk)} baris data ter-transformasi ke Kafka...")
+      producer.flush()
+      time.sleep(1) # Jeda per chunk agar streaming terasa natural
 
-        with csv_file.open(
-            "r",
-            encoding="utf-8-sig",
-            newline="",
-        ) as handle:
-            reader = csv.DictReader(handle)
+    print("Semua data US Accidents selesai dikirim ke Kafka!")
 
-            if not reader.fieldnames:
-                raise ValueError(f"Header CSV kosong: {csv_file}")
-
-            reader.fieldnames = [
-                name.strip() for name in reader.fieldnames
-            ]
-
-            if len(set(reader.fieldnames)) != len(reader.fieldnames):
-                raise ValueError(f"Header duplikat: {csv_file}")
-
-            missing = REQUIRED_COLUMNS - set(reader.fieldnames)
-
-            if missing:
-                raise ValueError(
-                    f"{csv_file}: kolom belum sesuai prepared dataset: "
-                    f"{sorted(missing)}"
-                )
-
-            for row in reader:
-                if None in row or any(
-                    value is None for value in row.values()
-                ):
-                    raise ValueError(
-                        f"Jumlah kolom tidak sesuai pada {csv_file}"
-                    )
-
-                yield csv_file.relative_to(DATA_DIR).as_posix(), row
-
-
-def main():
-    if MAX_EVENTS < 0 or INTERVAL < 0:
-        raise ValueError("MAX_EVENTS dan interval harus >= 0")
-
-    producer = connect_kafka()
-    sent = 0
-
-    try:
-        for source_file, row in read_records():
-            if MAX_EVENTS and sent >= MAX_EVENTS:
-                break
-
-            message = {
-                "schema_version": 1,
-                "source_kind": "historical_replay",
-                "dataset_id": DATASET_ID,
-                "source_file": source_file,
-                "data": row,
-            }
-
-            zone_key = row["Zone_ID"].strip() or "UNKNOWN"
-
-            # Tunggu acknowledgment broker sebelum melanjutkan.
-            result = producer.send(
-                TOPIC,
-                key=zone_key,
-                value=message,
-            ).get(timeout=40)
-
-            sent += 1
-
-            print(
-                f"[PRODUCED] count={sent} "
-                f"id={row['ID']} "
-                f"partition={result.partition} "
-                f"offset={result.offset}",
-                flush=True,
-            )
-
-            time.sleep(INTERVAL)
-
-        print(
-            f"[REPLAY-FINISHED] total={sent}; historical_replay=true",
-            flush=True,
-        )
-
-    finally:
-        producer.close(timeout=5)
+  except Exception as e:
+    print(f"Terjadi kesalahan pada producer: {e}")
+  finally:
+    producer.close()
 
 
 if __name__ == "__main__":
-    main()
+  run_producer()

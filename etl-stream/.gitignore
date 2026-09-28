@@ -4,6 +4,7 @@
 
 /data/
 /logs/
+/docker-volume/
 
 __pycache__/
 *.py[cod]
