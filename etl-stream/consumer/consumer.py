@@ -4,6 +4,7 @@ import time
 from dotenv import load_dotenv
 from kafka import KafkaConsumer
 import psycopg2
+import math
 
 load_dotenv()
 
@@ -37,6 +38,17 @@ def parse_value_deserializer(serialized_message):
     if serialized_message is None:
         return None
     return json.loads(serialized_message.decode("utf-8"))
+
+def clean_value(val):
+    if val is None:
+       return None
+    # Jika tipe data float dan bernilai NaN
+    if isinstance(val, float) and math.isnan(val):
+       return None
+    # Jika berupa string "NaN", "NaT", atau string kosong
+    if isinstance(val, str) and val.strip().lower() in ["nan", "nat", ""]:
+       return None
+    return val
 
 def run_consumer():
     print("Menunggu Kafka siap untuk Consumer..")
@@ -81,22 +93,28 @@ def run_consumer():
         """
 
     batch_count = 0
+# Fungsi pembantu untuk membersihkan nilai NaN / string kosong menjadi None (NULL di SQL)
 
     for message in consumer:
-        data = message.value
-        if not data:
-            continue
+      data = message.value
+      if not data:
+        continue
 
-        try:
-            cursor.execute(insert_query, data)
-            db_conn.commit()
-            batch_count += 1
+      try:
+        # Bersihkan semua field dalam dictionary data agar string 'NaN' menjadi None
+        cleaned_data = {k: clean_value(v) for k, v in data.items()}
 
-            if batch_count % 1000 == 0:
-                print(f"Berhasil menyimpan {batch_count} data ke PostgreSQL")
+        # Eksekusi query menggunakan data yang sudah bersih
+        cursor.execute(insert_query, cleaned_data)
+        db_conn.commit()
+        batch_count += 1
 
-        except Exception as e:
-            print(f"Error saat memasukkan data ke DB: {e}")
-            db_conn.rollback()
+        if batch_count % 1000 == 0:
+          print(f"Berhasil menyimpan {batch_count} data ke PostgreSQL")
+
+      except Exception as e:
+        print(f"Error saat memasukkan data ke DB: {e}")
+        db_conn.rollback()
 if __name__ == "__main__":
     run_consumer()
+

@@ -30,7 +30,7 @@ chunk_size = 10000  # Membaca 10.000 baris sekali jalan agar RAM aman
 
 
 def transform_chunk(chunk):
-    # 1. Membersihkan nama kolom agar sesuai dengan init.sql & consumer.py
+    # 1. Membersihkan nama kolom
     chunk.columns = (
         chunk.columns.str.replace("(","_",regex=False)
         .str.replace(")","",regex=False)
