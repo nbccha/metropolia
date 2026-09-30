@@ -1,0 +1,4 @@
+h2o-wave
+psycopg2-binary
+pandas
+dotenv

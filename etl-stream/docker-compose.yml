@@ -78,3 +78,18 @@ services:
     networks:
       - streaming-net
 
+  dashboard:
+    build: ./dashboard
+    container_name: dashboard
+    ports:
+      - "10101:10101"
+    environment:
+      - DB_HOST=${POSTGRES_HOST}
+      - DB_USER=${POSTGRES_USER}
+      - DB_PASSWORD=${POSTGRES_PASSWORD}
+      - DB_NAME=${POSTGRES_DB}
+    depends_on:
+      - postgres
+    networks:
+      - streaming-net
+
