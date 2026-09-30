@@ -1,36 +1,38 @@
 # ==============================================================================
 # SKRIP TRANSFORMASI PYSPARK: US ACCIDENTS (DATA BERSIH) + ZONE LOOKUP
-# Sumber 1: data/US_Accidents_Clean/<tahun>/*.csv  -> ringkasan bulanan per zona
-# Sumber 2: data/Zone_Lookup/zone.csv              -> tabel referensi zona (dim_zone)
 # ==============================================================================
 
 import glob
 import os
 
-# comment untuk push
-
 from pyspark.sql import SparkSession
 from pyspark.sql.functions import (
     col, trunc, to_timestamp, substring, when, lit, coalesce, trim, lower,
-    sum as _sum, avg as _avg, count as _count, round as _round,
+    sum as _sum, avg as _avg, count as _count, round as _round, concat, dayofweek
 )
 
 # ------------------------------------------------------------------------------
-# PENGATURAN (ubah di sini kalau perlu)
+# PENGATURAN LOKASI DATA (Updated to Raw Dataset)
 # ------------------------------------------------------------------------------
 DATA_ROOT = "/opt/airflow/data"
-ACCIDENT_DIR = f"{DATA_ROOT}/processed/US_Accidents_Clean"   # berisi folder 2016 ... 2023
-SAMPLE_DIR = f"{DATA_ROOT}/sample"                            # sampel kecil (untuk repo GitHub)
-ZONE_DIR = f"{DATA_ROOT}/processed/Zone_Lookup"               # berisi zone.csv
 
-CSV_SEP = ","                                      # pemisah kolom CSV
+# File RAW kecelakaan asli dari Kaggle
+ACCIDENT_FILE = f"{DATA_ROOT}/raw/US_Accidents_March23.csv"
+SAMPLE_DIR = f"{DATA_ROOT}/sample"
+
+# Folder tabel lookup zona (referensi)
+ZONE_DIR = f"{DATA_ROOT}/processed/Zone_Lookup"  
+
+CSV_SEP = ","
 DRIVER_MEMORY = os.environ.get("SPARK_DRIVER_MEMORY", "3g")
 
+# 1. Kolom yang wajib ada di file RAW US_Accidents_March23.csv
 ACCIDENT_REQUIRED = [
-    "Zone_ID", "Severity", "Start_Time", "Distance(mi)", "Is_Weekend",
-    "Duration_Minutes", "Temperature(F)", "Visibility(mi)", "Wind_Speed(mph)",
-    "Junction", "Road_Hazard_Feature_Count", "Risk_Label",
+    "Severity", "Start_Time", "Start_Lat", "Start_Lng", "Distance(mi)",
+    "Temperature(F)", "Visibility(mi)", "Wind_Speed(mph)", "Junction"
 ]
+
+# 2. Kolom yang wajib ada di file Zone_Lookup/zone.csv (TETAP DIPAKAI)
 ZONE_REQUIRED = ["Zone_ID", "Zone_Center_Lat", "Zone_Center_Lng", "Total_Records"]
 
 # Batas kewajaran (di luar batas -> NULL, tidak ikut rata-rata)
@@ -75,9 +77,73 @@ def build_zone_dim(df_zone_raw):
     ).filter(col("zone_id").isNotNull() & (col("zone_id") != "")) \
      .dropDuplicates(["zone_id"])
 
+def generate_zone_id(df):
+    """Membuat Zone_ID otomatis dari Start_Lat dan Start_Lng mentah"""
+    return df.withColumn("lat_grid", _round(col("Start_Lat"), 1)) \
+             .withColumn("lng_grid", _round(col("Start_Lng"), 1)) \
+             .withColumn("zone_id", concat(lit("ZONE_"), col("lat_grid"), lit("_"), col("lng_grid")))
+
 
 def build_accident_summary(df_raw):
-    """Membersihkan data kecelakaan lalu meringkasnya per bulan x zona x label risiko."""
+    """Membersihkan data kecelakaan MENTAH lalu meringkasnya per bulan x zona x label risiko."""
+
+    # 1. Generate Zone_ID dari koordinat raw
+    df = generate_zone_id(df_raw)
+
+    # 2. PILIH KOLOM & RAPIKAN TIPE DATA DARI RAW DATA
+    df = df.select(
+        coalesce(col("zone_id"), lit("UNKNOWN")).alias("zone_id"),
+        
+        # Penentuan Risk_Label dari Severity mentah
+        when(col("Severity").cast("int") >= 3, lit("Bahaya"))
+            .otherwise(lit("Waspada")).alias("risk_label"),
+            
+        to_timestamp(substring(col("Start_Time"), 1, 19), "yyyy-MM-dd HH:mm:ss").alias("start_time"),
+        col("Severity").cast("double").alias("severity"),
+        col("`Distance(mi)`").cast("double").alias("distance_mi"),
+        
+        # Hitung durasi (menit) jika ada End_Time di raw data
+        when(col("End_Time").isNotNull(), 
+             (to_timestamp(substring(col("End_Time"), 1, 19), "yyyy-MM-dd HH:mm:ss").cast("long") - 
+              to_timestamp(substring(col("Start_Time"), 1, 19), "yyyy-MM-dd HH:mm:ss").cast("long")) / 60.0
+        ).otherwise(lit(None)).alias("duration_min"),
+        
+        col("`Temperature(F)`").cast("double").alias("temp_f"),
+        col("`Visibility(mi)`").cast("double").alias("visibility_mi"),
+        col("`Wind_Speed(mph)`").cast("double").alias("wind_mph"),
+        
+        # Cek Is_Weekend langsung dari Start_Time mentah
+        (dayofweek(to_timestamp(substring(col("Start_Time"), 1, 19), "yyyy-MM-dd HH:mm:ss")).isin([1, 7])).alias("is_weekend"),
+        coalesce(lower(trim(col("Junction"))) == "true", lit(False)).alias("is_junction"),
+        lit(0.0).alias("hazard_count") # Default 0 untuk data raw
+    )
+
+    # 3. CLEANSING RINGAN & AGREGASI
+    df = df.filter(col("start_time").isNotNull()) \
+        .withColumn("accident_month", trunc(col("start_time").cast("date"), "month")) \
+        .withColumn("duration_ok",
+                    when((col("duration_min") > 0) & (col("duration_min") <= MAX_DURATION_MIN),
+                         col("duration_min"))) \
+        .withColumn("temp_c",
+                    when(col("temp_f").between(MIN_TEMP_F, MAX_TEMP_F),
+                         (col("temp_f") - 32.0) * 5.0 / 9.0)) \
+        .withColumn("distance_ok", when(col("distance_mi") >= 0, col("distance_mi"))) \
+        .withColumn("visibility_ok", when(col("visibility_mi") >= 0, col("visibility_mi"))) \
+        .withColumn("wind_ok", when(col("wind_mph") >= 0, col("wind_mph"))) \
+        .withColumn("hazard_ok", when(col("hazard_count") >= 0, col("hazard_count")))
+
+    return df.groupBy("accident_month", "zone_id", "risk_label").agg(
+        _count("*").alias("total_accidents"),
+        _sum(when(col("is_weekend"), 1).otherwise(0)).alias("weekend_accidents"),
+        _sum(when(col("is_junction"), 1).otherwise(0)).alias("junction_accidents"),
+        _round(_avg("severity"), 2).alias("avg_severity"),
+        _round(_avg("distance_ok"), 2).alias("avg_distance_mi"),
+        _round(_avg("duration_ok"), 2).alias("avg_duration_min"),
+        _round(_avg("temp_c"), 2).alias("avg_temperature_c"),
+        _round(_avg("visibility_ok"), 2).alias("avg_visibility_mi"),
+        _round(_avg("wind_ok"), 2).alias("avg_wind_speed_mph"),
+        _round(_avg("hazard_ok"), 2).alias("avg_road_hazard_count"),
+    )
 
     # --------------------------------------------------------------------------
     # LANGKAH 1: PILIH KOLOM & RAPIKAN TIPE DATA
@@ -151,7 +217,7 @@ def run_etl():
         .config("spark.jars.packages", "org.postgresql:postgresql:42.6.0") \
         .getOrCreate()
 
-    # Host wajib 'target-postgres' (nama service di docker-compose), BUKAN 'localhost'.
+    # Host 'target-postgres' adalah nama service di docker-compose
     jdbc_url = "jdbc:postgresql://target-postgres:5432/accident_warehouse"
     db_properties = {
         "user": "de_user",
@@ -171,16 +237,21 @@ def run_etl():
     df_zone.write.jdbc(url=jdbc_url, table="staging_dim_zone", mode="overwrite", properties=db_properties)
 
     # --------------------------------------------------------------------------
-    # TAHAP 3: DATA KECELAKAAN (besar) -> staging_zone_accident_summary
+    # TAHAP 3: DATA KECELAKAAN RAW -> staging_zone_accident_summary (TARUH DI SINI!)
     # --------------------------------------------------------------------------
-    # Pakai folder data penuh kalau ada, kalau tidak (misal repo hasil clone) pakai sampel.
-    input_dir = ACCIDENT_DIR if has_csv(ACCIDENT_DIR) else SAMPLE_DIR
-    print(f">> [EXTRACT] Membaca data kecelakaan dari folder: {input_dir}")
-    df_raw = read_csv_folder(spark, input_dir)
-    check_columns(df_raw, ACCIDENT_REQUIRED, "kecelakaan")
+    print(f">> [EXTRACT] Membaca data kecelakaan MENTAH dari: {ACCIDENT_FILE}")
+    
+    # Membaca satu file CSV raw langsung
+    df_raw = spark.read \
+        .option("header", True) \
+        .option("sep", CSV_SEP) \
+        .option("quote", '"') \
+        .option("escape", '"') \
+        .csv(ACCIDENT_FILE)
+        
+    check_columns(df_raw, ACCIDENT_REQUIRED, "kecelakaan raw")
 
-    print(">> [TRANSFORM] Membersihkan data dan menghitung ringkasan bulanan per zona...")
-    # cache() supaya folder data yang besar hanya dibaca SEKALI.
+    print(">> [TRANSFORM] Membersihkan data mentah dan menghitung ringkasan bulanan per zona...")
     df_summary = build_accident_summary(df_raw).cache()
     n_rows = df_summary.count()
     n_accidents = df_summary.agg(_sum("total_accidents")).first()[0]
