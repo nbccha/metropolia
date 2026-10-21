@@ -26,7 +26,7 @@ producer = KafkaProducer(
 
 # Path file CSV di dalam container Docker (hasil mounting volume)
 csv_file_path = "/app/data/us_accidents.csv"
-chunk_size = 10000  # Membaca 10.000 baris sekali jalan agar RAM aman
+chunk_size = 100  # Membaca 100 baris sekali jalan agar RAM aman
 
 
 def transform_chunk(chunk):
@@ -109,7 +109,7 @@ def run_producer():
 
       print(f"Berhasil mengirim {len(processed_chunk)} baris data ter-transformasi ke Kafka...")
       producer.flush()
-      time.sleep(1) # Jeda per chunk agar streaming terasa natural
+      time.sleep(5) # Jeda per chunk agar streaming terasa natural
 
     print("Semua data US Accidents selesai dikirim ke Kafka!")
 

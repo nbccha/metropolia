@@ -83,6 +83,8 @@ services:
     container_name: dashboard
     ports:
       - "10101:10101"
+    volumes:
+      - ./dashboard:/app
     environment:
       - DB_HOST=${POSTGRES_HOST}
       - DB_USER=${POSTGRES_USER}
